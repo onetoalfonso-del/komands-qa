@@ -8733,6 +8733,8 @@ def _snow_eval(rows, aid, since_ms, table, base):
     rc = str(r.get("u_return_code") or "").strip()
     desc = str(r.get("u_return_code_desc") or "").strip()
     co = str(r.get("u_customer_order") or "").strip()
+    if len(co) == 32 and all(c in "0123456789abcdef" for c in co):
+        co = ""   # referencia (sys_id) sin número legible: no aporta en el mensaje
     url = f"{base}/{table}.do?sys_id={r.get('sys_id', '')}"
     msg = f"SN DEV {table}" + (f" · código {rc}" if rc else "") + (f" · {desc}" if desc else "") + (f" · {co}" if co else "")
     if not rc and not desc:
