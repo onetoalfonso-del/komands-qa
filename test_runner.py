@@ -20697,7 +20697,19 @@ var _ATRF_ENDPOINT_MAP_ASYNC={
   "Reinicio ONT":                        "fullFillment-oNTRestartAsync/v1/ONTRestartAsync",
   "RetrieveAccess ONT":                  "fullFillment-oNTRetrieveAsync/v1/ONTRetrieveAsync",
   "Consulta de Alarmas":                 "fullFillment-oNTRetrieveAsync/v1/ONTRetrieveAsync",
-  "Cambio de Fibra":                     "fullFillment-FiberChangeAsync/v1/fiberChangeAsync"
+  "Cambio de Fibra":                     "fullFillment-FiberChangeAsync/v1/fiberChangeAsync",
+  "Asignación":                          "fullFillment-assignmentAsyncSSAA/v1/assignmentAsyncSSAA",
+  "Cancelación Intervención Asegurada":  "fullFillment-interventionCancellationAsync/v1/interventionCancellationAsync",
+  "Cancelación Orden de Servicio":       "fullFillment-oossCancellationAsync/v1/oossCancellationAsync",
+  "Baja Total de Servicio":              "fullFillment-accessDeregistrationAsync/v1/accessDeregistrationAsync",
+  "Consulta Estado Vecino (GET)":        "fullFillment-estadoVecinoasync/v1/estado_vecino_api/async/{accessId}",
+  "Modificación de Dispositivo":         "fullFillment-deviceModificationAsync/v1/deviceModificationAsync"
+};
+// SSAA (colección 0002 Servicios Avanzados): rutas propias; el resto usa el mapa asíncrono
+var _ATRF_ENDPOINT_MAP_SSAA={
+  "Factibilidad":                        "fullFillment-Factibilidad/v1/feasibilityUpselling",
+  "Activación":                          "fullFillment-ActivationSSAA/v1/registrationActivationSSAA",
+  "Modificación de Acceso":              "fullFillment-ModificationSSAA/v1/registrationModificationSSAA"
 };
 function _atrf_splitNote(s){
   s=String(s==null?'':s);var i=s.lastIndexOf('  // ⚠');
@@ -20728,7 +20740,7 @@ function _atrf_openTcModal(qi,idx){
   var badge=document.getElementById('atrf-tc-modal-badge');
   badge.textContent=r.pass?'✓ Pasó':'✗ Falló';
   badge.className='atrf-badge '+(r.pass?'atrf-badge-ok':'atrf-badge-err');
-  document.getElementById('atrf-tc-modal-endpoint').textContent=((q.cfg&&q.cfg.tex==='Asíncrono'&&_ATRF_ENDPOINT_MAP_ASYNC[r.func])||_ATRF_ENDPOINT_MAP[r.func])||'/api/'+r.func;
+  document.getElementById('atrf-tc-modal-endpoint').textContent=((q.cfg&&q.cfg.tsvc==='SSAA'&&_ATRF_ENDPOINT_MAP_SSAA[r.func])||(q.cfg&&(q.cfg.tex==='Asíncrono'||q.cfg.tsvc==='SSAA')&&_ATRF_ENDPOINT_MAP_ASYNC[r.func])||_ATRF_ENDPOINT_MAP[r.func])||'/api/'+r.func;
   var stBadge=document.getElementById('atrf-tc-status-badge');
   var code=r.httpCode||(r.pass?200:500);
   stBadge.textContent=code?String(code):'';
