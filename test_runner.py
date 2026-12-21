@@ -119,7 +119,8 @@ def _apim_amb_name(body: dict) -> str:
     a = str(body.get("ambiente") or "").strip().upper()
     if a:
         return a
-    if "apixqa" in str(body.get("ambUrl") or "").lower():
+    _u = str(body.get("ambUrl") or "").lower()
+    if "apixqa" in _u or "apixdev" in _u:
         return "DEV"
     return ""
 
@@ -21082,7 +21083,7 @@ function _atrf_openTcModal(qi,idx){
     if(r.coreuse_url){_cuLink.style.display='';_cuLink.href=r.coreuse_url;}else{_cuLink.style.display='none';}
   }else{_cuBanner.style.display='none';}
   // Ambiente DEV: el resultado se revisa en ServiceNow DEV (link directo filtrado por Access ID)
-  var _isDevQ=!!(q.cfg&&(String(q.cfg.ambiente||'').toUpperCase()==='DEV'||String(q.cfg.ambUrl||'').indexOf('apixqa')>=0));
+  var _isDevQ=!!(q.cfg&&(String(q.cfg.ambiente||'').toUpperCase()==='DEV'||/apix(qa|dev)/.test(String(q.cfg.ambUrl||''))));
   var _cuLbl=document.getElementById('atrf-tc-cu-lbl');if(_cuLbl)_cuLbl.textContent=_isDevQ?'SN DEV':'CoreUse';
   _cuLink.textContent='Ver →';
   var _snT=_isDevQ&&_ATRF_SN_TABLE[r.func];
@@ -21435,7 +21436,7 @@ async function _atrf_runSelected(){
     // ── Grupos de dependencia (misma lógica que el scheduler Python) ──────────
     var _asyncMode=q.cfg&&(q.cfg.tex==='Asíncrono'||q.cfg.tsvc==='SSAA');  // SSAA: colección asíncrona
     // Ambiente DEV (Proyecto APIM): el resultado se valida en ServiceNow DEV (onndev) en vez de CoreUse
-    var _snowV=!!(q.cfg&&(String(q.cfg.ambiente||'').toUpperCase()==='DEV'||String(q.cfg.ambUrl||'').indexOf('apixqa')>=0));
+    var _snowV=!!(q.cfg&&(String(q.cfg.ambiente||'').toUpperCase()==='DEV'||/apix(qa|dev)/.test(String(q.cfg.ambUrl||''))));
     // En async: Activación entra al grupo secuencial para que ONTRetrieve/ONTRestart/AccesStatusAsync
     // solo arranquen después de que Activación complete (no en paralelo con ella).
     // ONTRestart/ONTRetrieve/AccesStatus requieren la Activación completa también en síncrono.
