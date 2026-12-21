@@ -8701,15 +8701,61 @@ def _snow_dev_get(path: str, params: dict, timeout: int = 25):
 
 _snow_health_cache = {"ts": 0.0, "res": None}
 
+# ── Puente SN DEV: el navegador del usuario (con su sesión y su doble factor) lee
+# ServiceNow y devuelve el resultado. Sirve cuando no hay usuario de integración.
+# Pestaña SN (marcador) ⇄ postMessage ⇄ ventana /snow-bridge (runner) ⇄ estos endpoints.
+_SNB = {"jobs": {}, "seen": 0.0}
+_SNB_ALIVE_S = 45
+
+
+def _snb_alive() -> bool:
+    import time as _t
+    return _t.time() - _SNB["seen"] < _SNB_ALIVE_S
+
+
+def _snow_eval(rows, aid, since_ms, table, base):
+    """Evalúa las filas del flujo (API o puente) → dict con el formato de /api/coreuse/poll."""
+    import datetime as _dt
+    rows = [r for r in (rows or []) if str(r.get(_SNOW_AID_FIELD) or "").strip() == aid]
+    if since_ms:
+        lim = _dt.datetime.utcfromtimestamp(float(since_ms) / 1000) - _dt.timedelta(seconds=90)
+
+        def _ok(r):
+            try:
+                return _dt.datetime.strptime(str(r.get("sys_created_on"))[:19], "%Y-%m-%d %H:%M:%S") >= lim
+            except Exception:
+                return True
+        rows = [r for r in rows if _ok(r)]
+    if not rows:
+        return {"status": "pending", "message": f"Aún no aparece en {table} (SN DEV)"}
+    rows.sort(key=lambda r: str(r.get("sys_created_on") or ""), reverse=True)
+    r = rows[0]
+    rc = str(r.get("u_return_code") or "").strip()
+    desc = str(r.get("u_return_code_desc") or "").strip()
+    co = str(r.get("u_customer_order") or "").strip()
+    url = f"{base}/{table}.do?sys_id={r.get('sys_id', '')}"
+    msg = f"SN DEV {table}" + (f" · código {rc}" if rc else "") + (f" · {desc}" if desc else "") + (f" · {co}" if co else "")
+    if not rc and not desc:
+        return {"status": "pending", "message": msg + " · en proceso", "url": url}
+    ok = (rc == "0") if rc else ("con éxito" in desc.lower() or "exitos" in desc.lower())
+    return {"status": "success" if ok else "failure", "message": msg, "url": url}
+
 
 @app.get("/api/snow/health")
 async def api_snow_health(force: int = 0):
     import time as _t, asyncio as _aio
+    base, user, pw, _tb = _snow_dev_cfg()
+    if not (user and pw):
+        # Sin usuario de integración: vale el puente si está abierto
+        if _snb_alive():
+            return JSONResponse({"ok": True, "msg": "", "mode": "puente", "instance": base})
+        return JSONResponse({"ok": False, "mode": "", "instance": base,
+                             "msg": "puente SN DEV cerrado: abre SN DEV y activa el marcador \"Puente SN DEV\""})
     if not force and _snow_health_cache["res"] and _t.time() - _snow_health_cache["ts"] < 60:
         return JSONResponse(_snow_health_cache["res"])
     code, data, err = await _aio.to_thread(_snow_dev_get, "/api/now/table/u_assignment",
                                            {"sysparm_limit": 1, "sysparm_fields": "sys_id"})
-    res = {"ok": code == 200, "msg": "" if code == 200 else err, "instance": _snow_dev_cfg()[0]}
+    res = {"ok": code == 200, "msg": "" if code == 200 else err, "mode": "api", "instance": base}
     _snow_health_cache.update(ts=_t.time(), res=res)
     return JSONResponse(res)
 
@@ -8730,48 +8776,139 @@ async def api_snow_fields(table: str = "u_assignment"):
 
 @app.post("/api/snow/poll")
 async def api_snow_poll(request: Request):
-    """Una lectura del flujo en SN DEV. Mismo formato que /api/coreuse/poll:
-    { status: success|failure|pending|error|not_applicable, message, url }"""
-    import asyncio as _aio, datetime as _dt
+    """Una lectura del flujo en SN DEV (API con usuario de integración o puente del navegador).
+    Mismo formato que /api/coreuse/poll: { status: success|failure|pending|error|not_applicable, message, url }"""
+    import asyncio as _aio, time as _t
     body = await request.json()
     aid = (body.get("access_id") or "").strip()
     fn = (body.get("func_name") or "").strip()
     since_ms = body.get("since_ms") or 0
-    base, _u, _p, tables = _snow_dev_cfg()
+    base, user, pw, tables = _snow_dev_cfg()
     table = tables.get(fn)
     if not aid:
         return JSONResponse({"status": "not_applicable", "message": "Sin access ID"})
     if not table:
         return JSONResponse({"status": "not_applicable", "message": f"Sin tabla de SN DEV para {fn}"})
-    q = f"{_SNOW_AID_FIELD}={aid}^ORDERBYDESCsys_created_on"
-    code, data, err = await _aio.to_thread(_snow_dev_get, f"/api/now/table/{table}",
-                                           {"sysparm_query": q, "sysparm_limit": 5,
-                                            "sysparm_exclude_reference_link": "true"})
-    if code != 200:
-        return JSONResponse({"status": "error", "message": err})
-    rows = (data or {}).get("result") or []
-    # Si el campo no existiera SN ignora el filtro: se confirma el Access ID en cada fila
-    rows = [r for r in rows if str(r.get(_SNOW_AID_FIELD) or "").strip() == aid]
-    if since_ms:
-        lim = _dt.datetime.utcfromtimestamp(float(since_ms) / 1000) - _dt.timedelta(seconds=90)
-        def _ok(r):
-            try:
-                return _dt.datetime.strptime(str(r.get("sys_created_on")), "%Y-%m-%d %H:%M:%S") >= lim
-            except Exception:
-                return True
-        rows = [r for r in rows if _ok(r)]
-    if not rows:
-        return JSONResponse({"status": "pending", "message": f"Aún no aparece en {table} (SN DEV)"})
-    r = rows[0]
-    rc = str(r.get("u_return_code") or "").strip()
-    desc = str(r.get("u_return_code_desc") or "").strip()
-    co = str(r.get("u_customer_order") or "").strip()
-    url = f"{base}/{table}.do?sys_id={r.get('sys_id', '')}"
-    msg = f"SN DEV {table}" + (f" · código {rc}" if rc else "") + (f" · {desc}" if desc else "") + (f" · {co}" if co else "")
-    if not rc and not desc:
-        return JSONResponse({"status": "pending", "message": msg + " · en proceso", "url": url})
-    ok = (rc == "0") if rc else ("con éxito" in desc.lower() or "exitos" in desc.lower())
-    return JSONResponse({"status": "success" if ok else "failure", "message": msg, "url": url})
+    if user and pw:
+        q = f"{_SNOW_AID_FIELD}={aid}^ORDERBYDESCsys_created_on"
+        code, data, err = await _aio.to_thread(_snow_dev_get, f"/api/now/table/{table}",
+                                               {"sysparm_query": q, "sysparm_limit": 5,
+                                                "sysparm_exclude_reference_link": "true"})
+        if code != 200:
+            return JSONResponse({"status": "error", "message": err})
+        return JSONResponse(_snow_eval((data or {}).get("result"), aid, since_ms, table, base))
+    if not _snb_alive():
+        return JSONResponse({"status": "error",
+                             "message": "Puente SN DEV cerrado (abre SN DEV y activa el marcador \"Puente SN DEV\")"})
+    key = f"{table}|{aid}"
+    now = _t.time()
+    job = _SNB["jobs"].get(key)
+    if not job:
+        job = _SNB["jobs"][key] = {"id": key, "table": table, "aid": aid, "rows": None, "rt": 0.0, "err": ""}
+    job["req"] = now
+    if job["rows"] is None:
+        if job["err"]:
+            return JSONResponse({"status": "error", "message": "Puente SN DEV: " + job["err"]})
+        return JSONResponse({"status": "pending", "message": "Esperando al puente SN DEV…"})
+    return JSONResponse(_snow_eval(job["rows"], aid, since_ms, table, base))
+
+
+@app.get("/api/snow/bridge/jobs")
+async def api_snow_bridge_jobs():
+    import time as _t
+    now = _t.time()
+    _SNB["seen"] = now
+    for k in [k for k, j in _SNB["jobs"].items() if now - j.get("req", 0) > 600]:
+        _SNB["jobs"].pop(k, None)
+    return JSONResponse({"jobs": [{"id": j["id"], "table": j["table"], "aid": j["aid"]}
+                                  for j in _SNB["jobs"].values()],
+                         "instance": _snow_dev_cfg()[0]})
+
+
+@app.post("/api/snow/bridge/result")
+async def api_snow_bridge_result(request: Request):
+    import time as _t
+    body = await request.json()
+    job = _SNB["jobs"].get(str(body.get("id") or ""))
+    if not job:
+        return JSONResponse({"ok": False})
+    _SNB["seen"] = _t.time()
+    if body.get("error"):
+        job["err"] = str(body.get("error"))[:300]
+    else:
+        rows = body.get("rows") or []
+        keep = ("sys_id", "sys_created_on", _SNOW_AID_FIELD, "u_return_code", "u_return_code_desc", "u_customer_order")
+        job["rows"] = [{k: (r.get(k) if not isinstance(r.get(k), dict) else r.get(k).get("value"))
+                        for k in keep} for r in rows if isinstance(r, dict)][:10]
+        job["err"] = ""
+    job["rt"] = _t.time()
+    return JSONResponse({"ok": True})
+
+
+@app.get("/snow-bridge", response_class=HTMLResponse)
+async def snow_bridge_page():
+    return HTMLResponse(_SNOW_BRIDGE_HTML.replace("__SNURL__", _snow_dev_cfg()[0]))
+
+
+_SNOW_BRIDGE_HTML = r"""<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>Puente SN DEV</title>
+<style>body{font-family:system-ui,Segoe UI,Arial;background:#0f172a;color:#e2e8f0;margin:0;padding:18px;font-size:14px}
+h1{font-size:17px;margin:0 0 10px}.st{padding:10px 12px;border-radius:8px;margin:10px 0;font-weight:600}
+.ok{background:#14532d}.bad{background:#7f1d1d}.wait{background:#334155}
+a.bm{display:inline-block;padding:10px 16px;background:#22c55e;color:#04210f;border-radius:8px;font-weight:700;text-decoration:none;margin:8px 0}
+ol{padding-left:20px;line-height:1.6}#log{font-family:Consolas,monospace;font-size:12px;color:#94a3b8;max-height:220px;overflow:auto;white-space:pre-wrap}
+code{background:#1e293b;padding:1px 5px;border-radius:4px}</style></head><body>
+<h1>🔗 Puente ServiceNow DEV</h1>
+<div id="setup" style="display:none">
+<p>Instalación (una sola vez):</p>
+<ol><li>Arrastra este botón a tu <b>barra de favoritos</b>: <br><a class="bm" id="bm" href="#">Puente SN DEV</a></li>
+<li>Entra a <a style="color:#60a5fa" target="_blank" id="snlist" href="#">ServiceNow DEV (lista de Asignaciones)</a> con tu usuario y doble factor.</li>
+<li>En esa pestaña de ServiceNow haz clic en el favorito <b>Puente SN DEV</b>: se abre esta ventana conectada.</li>
+<li>Deja abiertas la pestaña de ServiceNow y la ventana del puente mientras ejecutas en DEV.</li></ol>
+</div>
+<div id="st" class="st wait">Iniciando…</div>
+<div id="log"></div>
+<script>
+var SN='__SNURL__';var R=location.origin;
+var bm="javascript:(function(){var R='"+R+"';if(location.origin!=='"+SN+"'){alert('Usa este favorito en una pesta'+String.fromCharCode(241)+'a de ServiceNow DEV');return;}"
+ +"var w=window.open(R+'/snow-bridge','snbridge','width=460,height=560');if(window.__snb)return;window.__snb=1;"
+ +"window.addEventListener('message',function(e){if(e.origin!==R)return;var d=e.data||{};if(d.t!=='snb-q')return;"
+ +"if(!/^[a-z0-9_]+$/.test(d.table))return;var q='u_access_id_vno='+d.aid+'^ORDERBYDESCsys_created_on';"
+ +"var f='sys_id,sys_created_on,u_access_id_vno,u_return_code,u_return_code_desc,u_customer_order';"
+ +"var send=function(m){try{e.source.postMessage(m,R);}catch(x){}};"
+ +"fetch('/api/now/table/'+d.table+'?sysparm_limit=5&sysparm_exclude_reference_link=true&sysparm_fields='+f+'&sysparm_query='+encodeURIComponent(q),"
+ +"{credentials:'same-origin',headers:{'Accept':'application/json','X-UserToken':window.g_ck||''}})"
+ +".then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})"
+ +".then(function(j){send({t:'snb-r',id:d.id,rows:j.result||[]});})"
+ +".catch(function(err){fetch('/'+d.table+'_list.do?JSONv2&sysparm_record_count=5&sysparm_query='+encodeURIComponent(q),{credentials:'same-origin'})"
+ +".then(function(r){return r.json();}).then(function(j){send({t:'snb-r',id:d.id,rows:j.records||[]});})"
+ +".catch(function(e2){send({t:'snb-r',id:d.id,error:String(err)+' / '+String(e2)});});});"
+ +"});})();";
+document.getElementById('bm').href=bm;
+document.getElementById('snlist').href=SN+'/u_assignment_list.do';
+var st=document.getElementById('st'),lg=document.getElementById('log');
+function log(t){lg.textContent=new Date().toLocaleTimeString()+'  '+t+String.fromCharCode(10)+lg.textContent.slice(0,4000);}
+function S(c,t){st.className='st '+c;st.textContent=t;}
+var op=window.opener;
+if(!op){document.getElementById('setup').style.display='';S('wait','Puente no conectado: sigue los pasos de arriba.');}
+else{
+  window.addEventListener('message',function(e){
+    if(e.origin!==SN)return;var d=e.data||{};if(d.t!=='snb-r')return;
+    fetch('/api/snow/bridge/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).catch(function(){});
+    log((d.error?'error ':'ok ')+d.id+(d.error?' · '+d.error:' · '+(d.rows||[]).length+' fila(s)'));
+  });
+  async function tick(){
+    if(!window.opener||window.opener.closed){S('bad','La pestaña de ServiceNow se cerró: vuelve a abrirla y activa el favorito.');return;}
+    try{
+      var j=await (await fetch('/api/snow/bridge/jobs')).json();
+      var n=(j.jobs||[]).length;
+      S('ok','✅ Conectado · '+(n?n+' consulta(s) activas':'esperando pasos de DEV'));
+      (j.jobs||[]).forEach(function(x){try{window.opener.postMessage({t:'snb-q',id:x.id,table:x.table,aid:x.aid},SN);}catch(e){}});
+    }catch(e){S('bad','Sin conexión con el runner: '+e);}
+    setTimeout(tick,5000);
+  }
+  tick();
+}
+</script></body></html>"""
 
 
 # ─── Access ID tracking (tabla dedicada qa_access_ids) ───────────────────────
@@ -20942,6 +21079,18 @@ function _atrf_openTcModal(qi,idx){
     _cuMsg.style.color=r.pass?'var(--atrf-green)':'var(--atrf-red)';
     if(r.coreuse_url){_cuLink.style.display='';_cuLink.href=r.coreuse_url;}else{_cuLink.style.display='none';}
   }else{_cuBanner.style.display='none';}
+  // Ambiente DEV: el resultado se revisa en ServiceNow DEV (link directo filtrado por Access ID)
+  var _isDevQ=!!(q.cfg&&(String(q.cfg.ambiente||'').toUpperCase()==='DEV'||String(q.cfg.ambUrl||'').indexOf('apixqa')>=0));
+  var _cuLbl=document.getElementById('atrf-tc-cu-lbl');if(_cuLbl)_cuLbl.textContent=_isDevQ?'SN DEV':'CoreUse';
+  _cuLink.textContent='Ver →';
+  var _snT=_isDevQ&&_ATRF_SN_TABLE[r.func];
+  if(_snT){
+    var _snAid=(q.cfg&&q.cfg.accessId)||'';
+    var _snUrl=_ATRF_SN_BASE+'/'+_snT+'_list.do?sysparm_query='+encodeURIComponent('u_access_id_vno='+_snAid+'^ORDERBYDESCsys_created_on');
+    _cuBanner.style.display='flex';
+    if(!r.coreuse_msg){_cuIcon.textContent='🔗';_cuMsg.textContent='Revisa el resultado en ServiceNow DEV ('+_snT+')';_cuMsg.style.color='var(--atrf-text2)';}
+    _cuLink.style.display='';_cuLink.href=r.coreuse_url||_snUrl;_cuLink.textContent='Ver en SN DEV →';
+  }
   var nwmTab=document.getElementById('atrf-tc-tab-nwm');
   var nwmEl=document.getElementById('atrf-tc-modal-nwm');
   if(r.newmanOut){nwmTab.style.display='';nwmEl.textContent=r.newmanOut;}
@@ -21099,15 +21248,24 @@ function _atrfApiOnlySave(){
 (function(){function f(){try{if(localStorage.getItem('qa_apionly')==='1'){var e=document.getElementById('atrf-apionly');if(e)e.checked=true;}}catch(e){}}
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',f);else f();})();
 var _snHealth={ts:0,ok:true,msg:'',warned:false,apiOnly:false};
+var _ATRF_SN_BASE='https://onndev.service-now.com';
+var _ATRF_SN_TABLE={"Asignación":"u_assignment","Activación":"u_registration_activation",
+  "Modificación de Acceso":"u_registration_modification","Bloqueo de Servicio (BL)":"u_registration_modification",
+  "Desbloqueo de Servicio (DBL)":"u_registration_modification","Inicio Intervención Asegurada":"u_assured_intervention",
+  "Finalización Intervención Asegurada":"u_intervention_finalization","Cancelación Intervención Asegurada":"u_intervention_cancellation",
+  "Cancelación Orden de Servicio":"u_ooss_cancellation","Baja Total de Servicio":"u_access_deregistration",
+  "Modificación de Dispositivo":"u_device_modification","Cambio de Fibra":"u_fiber_change","Cambio de Pelo":"u_fiber_change",
+  "Reinicio ONT":"u_ont_restart","Consulta de Alarmas":"u_retrieve_data_ont","RetrieveAccess ONT":"u_retrieve_data_ont",
+  "RetrieveAccess":"u_retrieve_access","Diagnóstico de Acceso":"u_access_status"};
 async function _atrfSnOk(force){
   _snHealth.apiOnly=_atrfApiOnly();
   if(_snHealth.apiOnly){_snHealth.msg='modo Solo APIs activado';return false;}
-  if(!force&&_snHealth.ts&&Date.now()-_snHealth.ts<60000)return _snHealth.ok;
+  if(!force&&_snHealth.ts&&Date.now()-_snHealth.ts<15000)return _snHealth.ok;
   try{var r=await fetch('/api/snow/health'+(force?'?force=1':''));var d=await r.json();_snHealth.ok=!!d.ok;_snHealth.msg=d.msg||'';}
   catch(e){_snHealth.ok=false;_snHealth.msg='Error de red: '+e;}
   _snHealth.ts=Date.now();
   if(!_snHealth.ok&&!_snHealth.warned){_snHealth.warned=true;
-    if(typeof showToast==='function')showToast('⚠ ServiceNow DEV no disponible ('+_snHealth.msg+'): los pasos se evalúan solo con la respuesta de la API','warn');}
+    if(typeof showToast==='function')showToast('⚠ ServiceNow DEV no disponible ('+_snHealth.msg+'): los pasos se evalúan solo con la respuesta de la API. Abre el puente: '+location.origin+'/snow-bridge','warn');}
   if(_snHealth.ok)_snHealth.warned=false;
   return _snHealth.ok;
 }
@@ -24162,7 +24320,7 @@ function _trExport(){
     </div>
     <div id="atrf-tc-coreuse-banner" style="display:none;align-items:center;gap:8px;padding:6px 16px;font-size:11px;border-bottom:1px solid var(--atrf-border);background:rgba(61,214,140,.05)">
       <span id="atrf-tc-coreuse-icon" style="font-size:13px"></span>
-      <span style="color:var(--atrf-text2);font-size:10px;text-transform:uppercase;letter-spacing:.06em;font-family:var(--atrf-mono);flex-shrink:0">CoreUse</span>
+      <span id="atrf-tc-cu-lbl" style="color:var(--atrf-text2);font-size:10px;text-transform:uppercase;letter-spacing:.06em;font-family:var(--atrf-mono);flex-shrink:0">CoreUse</span>
       <span id="atrf-tc-coreuse-msg" style="font-weight:500;font-family:var(--atrf-mono);flex:1"></span>
       <a id="atrf-tc-coreuse-link" target="_blank" style="display:none;font-size:10px;color:var(--atrf-accent);text-decoration:none;font-family:var(--atrf-mono)" href="#">Ver →</a>
     </div>
