@@ -108,14 +108,11 @@ QA_ACTIVACION_REQUEST_MAP = {
 # Credenciales SOLO en variables de entorno de Railway: DEV_CLIENT_ID / DEV_CLIENT_SECRET
 # (genérico: <AMBIENTE>_CLIENT_ID / <AMBIENTE>_CLIENT_SECRET). Nunca en el código.
 # Rutas que en DEV (wave2) difieren de QA; el resto es igual.
-APIM_DEV_PATH_MAP = {
-    "/fullFillment-oNTRestartAsync/":          "/fullFillment-ONTRestartAsync/",
-    "/fullFillment-oNTRetrieveAsync/":         "/fullFillment-ONTRetrieveAsync/",
-    "/fullFillment-fiberChange/v1/fiberChange": "/fullFillment-fiberChange/v1/u_fiberChange",
-}
-APIM_DEV_PATH_MAP_TCH = {   # VNO 00 (Telefónica) usa su propia ONTRetrieve en DEV
-    "/retrieveDataONT/v1/ONTRetrieve": "/TCHretrieveDataONT/v1/ONTRetrieve",
-}
+# DEV usa exactamente las mismas rutas que QA (colecciones Fulfillment, Servicios Avanzados
+# y APIs asíncronas); las variantes de la colección wave2 se descartaron (decisión QA 21-12-2026).
+# Si algún día una ruta difiere solo en DEV, se agrega aquí: {"/ruta-qa": "/ruta-dev"}
+APIM_DEV_PATH_MAP = {}
+APIM_DEV_PATH_MAP_TCH = {}
 
 
 def _apim_amb_name(body: dict) -> str:
