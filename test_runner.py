@@ -6899,6 +6899,41 @@ async def atrf_run_step(request: Request):
     service_iptv= body.get("serviceIptv", True)
     async_mode  = body.get("asyncMode", False)
 
+    # ── SSAA (Servicios Avanzados, colección "0002 Servicios Avanzados") ──────
+    # Perfil SSAA en vez de plan de velocidad + VLANs. La colección usa las APIs
+    # asíncronas (assignmentAsyncSSAA, oossCancellationAsync, …) → modo async forzado.
+    is_ssaa = str(svc_type or "").upper() == "SSAA"
+    if is_ssaa:
+        async_mode = True
+    _ss_in = body.get("ssaa") or {}
+    if not isinstance(_ss_in, dict):
+        _ss_in = {}
+    _ss = {k: str(_ss_in.get(k) or "").strip() for k in
+           ("perfil", "nperfil", "inet", "tkip", "ninet", "ntkip", "tkipU", "inetU", "inet2C", "inet2U")}
+
+    def _ssaa_vlans(new=False):
+        d = {"u_inet_cvlan": (new and _ss["ninet"]) or _ss["inet"],
+             "u_tkip_datop_cvlan": (new and _ss["ntkip"]) or _ss["tkip"]}
+        # Opcionales (colección TIGO): solo se envían si vienen informados
+        for _k, _f in (("tkipU", "u_tkip_datop_uvlan"), ("inetU", "u_inet_uvlan"),
+                       ("inet2C", "u_inet2_cvlan"), ("inet2U", "u_inet2_uvlan")):
+            if _ss[_k]:
+                d[_f] = _ss[_k]
+        return d
+
+    def _ssaa_missing(need_vlans=True):
+        _f = []
+        if not _ss["perfil"]:
+            _f.append("u_perfil_ssaa")
+        if need_vlans and not _ss["inet"]:
+            _f.append("u_inet_cvlan")
+        if need_vlans and not _ss["tkip"]:
+            _f.append("u_tkip_datop_cvlan")
+        if not _f:
+            return None
+        return JSONResponse({"pass": False, "vno": vno, "func": func_name, "httpCode": 0, "req": "", "res": "",
+                             "error": "SSAA: faltan datos del formulario (" + ", ".join(_f) + "). La API no se llamó."})
+
     # ── Ambiente con credenciales propias (DEV = Proyecto APIM / wave2) ──────
     _amb_name = _apim_amb_name(body)
     _is_dev   = _amb_name == "DEV"
@@ -6951,7 +6986,7 @@ async def atrf_run_step(request: Request):
             "u_service_type": svc_type,
         }
         req_body_str = _j.dumps(req_body_dict, indent=4, ensure_ascii=False)
-        if use_pre or _is_dev:
+        if use_pre or _is_dev or is_ssaa:
             _fact_url = f"{apim_url.rstrip('/')}/fullFillment-Factibilidad/v1/feasibilityUpselling"
             _pass = False; _res_body = ""; _http_code = 0
             try:
@@ -7092,6 +7127,17 @@ async def atrf_run_step(request: Request):
             "u_service_ba": service_ba, "u_service_voip": service_voip, "u_service_iptv": service_iptv,
             "u_service_type": svc_type,
         }
+        if is_ssaa:
+            _miss = _ssaa_missing(need_vlans=False)
+            if _miss:
+                return _miss
+            req_body_dict = {
+                "u_access_id_vno": access_id,
+                "u_address_id": direccion, "u_address_mcd": address_mcd,
+                "u_id_vno": vno, "u_operation_type": "A",
+                "u_perfil_ssaa": _ss["perfil"],
+                "u_scenario": "Alta de Acceso", "u_service_type": "SSAA",
+            }
         req_body_str = _j.dumps(req_body_dict, indent=4, ensure_ascii=False)
         if async_mode:
             _asgn_url = f"{apim_url.rstrip('/')}/fullFillment-assignmentAsyncSSAA/v1/assignmentAsyncSSAA"
@@ -7167,6 +7213,8 @@ async def atrf_run_step(request: Request):
             "u_service_voip": service_voip,
             "u_service_iptv": service_iptv,
         }
+        if is_ssaa:
+            req_body_dict = {"u_access_id_vno": access_id, "u_id_vno": vno, "u_service_type": "SSAA"}
         req_body_str = _j.dumps(req_body_dict, indent=4, ensure_ascii=False)
         _cncl_url = (f"{apim_url.rstrip('/')}/fullFillment-oossCancellationAsync/v1/oossCancellationAsync" if async_mode
                      else f"{apim_url.rstrip('/')}/fullFillment-cancelServiceOrder/v1/oossCancellation")
@@ -7245,6 +7293,9 @@ async def atrf_run_step(request: Request):
                              "u_service_type": svc_type,
                              "u_service_ba": service_ba, "u_service_voip": service_voip,
                              "u_service_iptv": service_iptv}
+        if is_ssaa:
+            for _k in ("u_service_ba", "u_service_voip", "u_service_iptv"):
+                req_body_dict.pop(_k, None)
         req_body_str = _j.dumps(req_body_dict, indent=4, ensure_ascii=False)
         _ASYNC_IA_ENDPOINTS = {
             "Cancelación Intervención Asegurada": "/fullFillment-interventionCancellationAsync/v1/interventionCancellationAsync",
@@ -7321,7 +7372,7 @@ async def atrf_run_step(request: Request):
             "u_service_iptv": service_iptv,
             "u_serial_number": serial_num,
         }
-        if vno == "00":
+        if vno == "00" and not is_ssaa:
             # TCH: la Activación pide u_sl_id = isp_sl_id que devuelve la Asignación (sin serial ni VoIP/IPTV)
             _sl_id = str(body.get("slId") or "").strip()
             _sl_src = "runner (respuesta de la Asignación)" if _sl_id else ""
@@ -7341,8 +7392,33 @@ async def atrf_run_step(request: Request):
                                      "error": "TCH: no se encontró el isp_sl_id de la Asignación de este Access ID "
                                               "(ni en la respuesta ni en CoreUse). La Activación no se envió."})
             print(f"[activacion] TCH {access_id}: u_sl_id={_sl_id} ({_sl_src})")
+        if is_ssaa:
+            _miss = _ssaa_missing()
+            if _miss:
+                return _miss
+            if vno == "00":
+                # TIGO SSAA: u_sl_id = isp_sl_id de la Asignación; sin serial ni servicios
+                _sl_id = str(body.get("slId") or "").strip()
+                _sl_src = "runner (respuesta de la Asignación)" if _sl_id else ""
+                if not _sl_id:
+                    _sl_id, _sl_src = await _tch_sl_id_lookup(access_id)
+                req_body_dict = {"u_id_vno": vno, "u_access_id_vno": access_id, "u_operation_type": "A",
+                                 "u_perfil_ssaa": _ss["perfil"], "u_sl_id": _sl_id}
+                req_body_dict.update(_ssaa_vlans())
+                if not _sl_id:
+                    return JSONResponse({"pass": False, "vno": vno, "func": func_name, "httpCode": 0,
+                                         "req": _j.dumps(req_body_dict, indent=4, ensure_ascii=False), "res": "",
+                                         "error": "TIGO SSAA: no se encontró el isp_sl_id de la Asignación de este Access ID "
+                                                  "(ni en la respuesta ni en CoreUse). La Activación no se envió."})
+                print(f"[activacion] SSAA TIGO {access_id}: u_sl_id={_sl_id} ({_sl_src})")
+            else:
+                req_body_dict = {"u_id_vno": vno, "u_access_id_vno": access_id, "u_operation_type": "A",
+                                 "u_service_ba": service_ba, "u_service_voip": service_voip,
+                                 "u_service_iptv": service_iptv,
+                                 "u_perfil_ssaa": _ss["perfil"], "u_serial_number": serial_num}
+                req_body_dict.update(_ssaa_vlans())
         req_body_str = _j.dumps(req_body_dict, indent=4, ensure_ascii=False)
-        _activ_url = (f"{apim_url.rstrip('/')}/fullFillment-ActivationSSAA/v1/registrationActivationSSAA" if use_pre
+        _activ_url = (f"{apim_url.rstrip('/')}/fullFillment-ActivationSSAA/v1/registrationActivationSSAA" if (use_pre or is_ssaa)
                       else f"{apim_url.rstrip('/')}/fullFillment-activation/v1/registrationActivation")
         _pass = False; _res_body = ""; _http_code = 0
         try:
@@ -7411,8 +7487,16 @@ async def atrf_run_step(request: Request):
             "u_service_voip": service_voip,
             "u_service_iptv": service_iptv,
         }
+        _mod_ssaa = is_ssaa and _mod_op == "M"
+        if _mod_ssaa:
+            _miss = _ssaa_missing()
+            if _miss:
+                return _miss
+            req_body_dict = {"u_access_id_vno": access_id, "u_id_vno": vno, "u_operation_type": "M",
+                             "u_service_type": "SSAA", "u_perfil_ssaa": _ss["nperfil"] or _ss["perfil"]}
+            req_body_dict.update(_ssaa_vlans(new=True))
         req_body_str = _j.dumps(req_body_dict, indent=4, ensure_ascii=False)
-        _mod_url = (f"{apim_url.rstrip('/')}/fullFillment-ModificationSSAA/v1/registrationModificationSSAA" if use_pre
+        _mod_url = (f"{apim_url.rstrip('/')}/fullFillment-ModificationSSAA/v1/registrationModificationSSAA" if (use_pre or _mod_ssaa)
                     else f"{apim_url.rstrip('/')}/fullFillment-modification/v1/registrationModification")
         _pass = False; _res_body = ""; _http_code = 0
         try:
@@ -19135,7 +19219,7 @@ function _atrf_updatePlans(){
 }
 function _atrf_toggleVno(el){
   el.classList.toggle('on');
-  _atrf_updatePlans();
+  _atrf_updatePlans();_atrf_onSvcChange();
   var vnos=_atrf_getVnos();
   var note=document.getElementById('atrf-vno-multi-note');
   if(note)note.classList.toggle('show',vnos.length>1);
@@ -20008,7 +20092,7 @@ function _atrf_openNew(){
   ['atrf-dir','atrf-aid','atrf-sn','atrf-nsn'].forEach(function(id){var e=document.getElementById(id);if(e){e.value='';e.classList.remove('err');}});
   document.querySelectorAll('#atrf-vno-checks .atrf-vno-lbl').forEach(function(el){el.classList.remove('on');});
   var multiNote=document.getElementById('atrf-vno-multi-note');if(multiNote)multiNote.classList.remove('show');
-  _atrf_updatePlans();
+  _atrf_updatePlans();_atrf_onSvcChange();
   _atrf_updateAmbUrl();
   _atrf_updateAid();
   _atrf_updateSerials();
@@ -20054,6 +20138,9 @@ function _atrf_openEdit(qi){
   document.getElementById('atrf-sn').value=_atrf_snField(c.vno,c.sn);
   document.getElementById('atrf-nsn').value=_atrf_snField(c.vno,c.nsn);
   ['ba','voip','iptv'].forEach(function(k){var e=document.getElementById('atrf-svc-'+k);if(e)e.checked=c[k]!==false;});
+  if(c.ssaa){var _sm={perfil:'perfil',nperfil:'nperfil',inet:'inet',tkip:'tkip',ninet:'ninet',ntkip:'ntkip',tkipU:'tkipu',inetU:'inetu',inet2C:'inet2c',inet2U:'inet2u'};
+    Object.keys(_sm).forEach(function(k){var e=document.getElementById('atrf-ssaa-'+_sm[k]);if(e)e.value=c.ssaa[k]||'';});}
+  _atrf_onSvcChange();
   _atrfSel=[].concat(q.funcs||[]);
   _atrf_updateAmbUrl();_atrf_updateSerials();
   _atrf_updateSnLen('atrf-sn','atrf-sn-len');_atrf_updateSnLen('atrf-nsn','atrf-nsn-len');
@@ -20198,8 +20285,35 @@ var _ATRF_PRESETS={
   // Sanity: Fact → Asig → RetrieveAccess → Activ → IIA → CancelIA → IIA → ONTRestart → EstadoVecino
   //         → AccesStatus → ONTRetrieve → FiberChange → RetrieveAccess → ModAcceso → ModDisp → FIA
   //         → Baja
-  sanity: [0, 1, 12, 2, 3, 4, 3, 16, 13, 15, 18, 19, 12, 8, 9, 5, 7]
+  sanity: [0, 1, 12, 2, 3, 4, 3, 16, 13, 15, 18, 19, 12, 8, 9, 5, 7],
+  // SSAA (colección 0002 Servicios Avanzados): Fact → AsigSSAA → RetrieveAccess → EstadoVecino → ActivSSAA
+  //   → IIA → CancelIA → IIA → ModifSSAA → FIA → Baja
+  ssaa: [0, 1, 12, 13, 2, 3, 4, 3, 8, 5, 7],
+  // SSAA cancelación de orden: Fact → AsigSSAA → OossCancellationAsync
+  ssaa_cancel: [0, 1, 6]
 };
+// Botón SSAA: deja el formulario en SSAA (perfil + VLANs, asíncrono) y carga las APIs de la colección
+function _atrf_setSsaaPreset(name){
+  var t=document.getElementById('atrf-tsvc');if(t)t.value='SSAA';
+  _atrf_onSvcChange();
+  _atrf_setPreset(name);
+}
+function _atrf_onSvcChange(){
+  var ss=_atrf_v('atrf-tsvc')==='SSAA';
+  var tg=_atrf_getVnos().indexOf('00')>=0;
+  document.querySelectorAll('#atrf-modal-new .atrf-ssaa').forEach(function(e){e.style.display=ss?'':'none';});
+  document.querySelectorAll('#atrf-modal-new .atrf-ssaa-tigo').forEach(function(e){e.style.display=(ss&&tg)?'':'none';});
+  ['atrf-plan-wrap','atrf-nplan-wrap'].forEach(function(id){var e=document.getElementById(id);if(e)e.style.display=ss?'none':'';});
+  var tex=document.getElementById('atrf-tex');
+  if(tex){if(ss)tex.value='Asíncrono';tex.disabled=ss;tex.title=ss?'SSAA: la colección de Servicios Avanzados usa las APIs asíncronas':'';}
+}
+function _atrf_ssaaCfg(){
+  if(_atrf_v('atrf-tsvc')!=='SSAA')return null;
+  var g=function(id){return String(_atrf_v(id)||'').trim();};
+  return {perfil:g('atrf-ssaa-perfil'),nperfil:g('atrf-ssaa-nperfil'),inet:g('atrf-ssaa-inet'),tkip:g('atrf-ssaa-tkip'),
+    ninet:g('atrf-ssaa-ninet'),ntkip:g('atrf-ssaa-ntkip'),tkipU:g('atrf-ssaa-tkipu'),inetU:g('atrf-ssaa-inetu'),
+    inet2C:g('atrf-ssaa-inet2c'),inet2U:g('atrf-ssaa-inet2u')};
+}
 function _atrf_setPreset(name){
   var preset=_ATRF_PRESETS[name];
   if(!preset)return;
@@ -20268,6 +20382,11 @@ async function _atrf_enqueue(){
   if(!_atrf_v('atrf-dir').trim()){errors.push('Dirección es obligatoria');document.getElementById('atrf-dir').classList.add('err');}
   if(!_atrf_v('atrf-esc')){errors.push('Escenario es obligatorio');document.getElementById('atrf-esc').classList.add('err');}
   if(!_atrf_v('atrf-tex')){errors.push('Tipo de ejecución es obligatorio');document.getElementById('atrf-tex').classList.add('err');}
+  if(_atrf_v('atrf-tsvc')==='SSAA'){
+    if(!_atrf_v('atrf-ssaa-perfil').trim()){errors.push('SSAA: el Perfil SSAA (u_perfil_ssaa) es obligatorio');document.getElementById('atrf-ssaa-perfil').classList.add('err');}
+    if(!_atrf_v('atrf-ssaa-inet').trim()){errors.push('SSAA: u_inet_cvlan es obligatorio');document.getElementById('atrf-ssaa-inet').classList.add('err');}
+    if(!_atrf_v('atrf-ssaa-tkip').trim()){errors.push('SSAA: u_tkip_datop_cvlan es obligatorio');document.getElementById('atrf-ssaa-tkip').classList.add('err');}
+  }
   if(!_atrfSel.length){errors.push('Debes seleccionar al menos una funcionalidad');document.getElementById('atrf-funcs-err').classList.add('show');}
   var errEl=document.getElementById('atrf-val-err');
   if(errors.length){errEl.innerHTML=errors.map(function(e){return'· '+e;}).join('<br>');errEl.classList.add('show');if(errors.length===1&&errors[0].includes('funcionalidad'))_atrf_switchTab('funcs');else _atrf_switchTab('cfg');return;}
@@ -20308,7 +20427,7 @@ async function _atrf_enqueue(){
       if(!_atrfAutoState.nsn&&_atrf_v('atrf-nsn').trim()===_atrf_snField(vno,_eo.nsn))nsn_val=_eo.nsn||nsn_val;
     }
     var qname=name+(vnos.length>1?' [VNO '+vno+']':'');
-    var cfg={vno:vno,ambiente:amb,ambUrl:_atrfEnvUrls[amb]||'',tdir:_atrf_v('atrf-tdir'),direccion:dir,accessId:aid_val,tsvc:_atrf_v('atrf-tsvc'),esc:_atrf_v('atrf-esc'),tex:_atrf_v('atrf-tex'),bp:_atrf_v('atrf-bp'),plan:_atrf_v('atrf-plan'),nplan:_atrf_v('atrf-nplan'),sn:sn_val,nsn:nsn_val,ba:document.getElementById('atrf-svc-ba').checked,voip:document.getElementById('atrf-svc-voip').checked,iptv:document.getElementById('atrf-svc-iptv').checked};
+    var cfg={vno:vno,ambiente:amb,ambUrl:_atrfEnvUrls[amb]||'',tdir:_atrf_v('atrf-tdir'),direccion:dir,accessId:aid_val,tsvc:_atrf_v('atrf-tsvc'),esc:_atrf_v('atrf-esc'),tex:_atrf_v('atrf-tex'),bp:_atrf_v('atrf-bp'),plan:_atrf_v('atrf-plan'),nplan:_atrf_v('atrf-nplan'),sn:sn_val,nsn:nsn_val,ba:document.getElementById('atrf-svc-ba').checked,voip:document.getElementById('atrf-svc-voip').checked,iptv:document.getElementById('atrf-svc-iptv').checked,ssaa:_atrf_ssaaCfg()};
     var _old=_atrfEditIdx>=0&&!_edited?_atrfQueue[_atrfEditIdx]:null;
     if(_old){
       _edited=true;
@@ -20985,7 +21104,7 @@ async function _atrf_runSelected(){
     var vno=q.cfg&&q.cfg.vno||'';
     var _currentAccessId=q.cfg.accessId||'';
     // ── Grupos de dependencia (misma lógica que el scheduler Python) ──────────
-    var _asyncMode=q.cfg&&q.cfg.tex==='Asíncrono';
+    var _asyncMode=q.cfg&&(q.cfg.tex==='Asíncrono'||q.cfg.tsvc==='SSAA');  // SSAA: colección asíncrona
     // En async: Activación entra al grupo secuencial para que ONTRetrieve/ONTRestart/AccesStatusAsync
     // solo arranquen después de que Activación complete (no en paralelo con ella).
     // ONTRestart/ONTRetrieve/AccesStatus requieren la Activación completa también en síncrono.
@@ -21150,7 +21269,7 @@ async function _atrf_runSelected(){
             newSpeedPlan:q.cfg.nplan||'',ambUrl:q.cfg.ambUrl||'',ambiente:q.cfg.ambiente||'',slId:(vno==='00'&&fn==='Activación')?_mSlId:'',
             blPlan:_mBlPlan(),
             serviceBa:q.cfg.ba!==false,serviceVoip:q.cfg.voip!==false,
-            serviceIptv:q.cfg.iptv!==false,asyncMode:_asyncMode},_ctoPayload));
+            serviceIptv:q.cfg.iptv!==false,asyncMode:_asyncMode,ssaa:q.cfg.ssaa||null},_ctoPayload));
         var resp=await fetch('/api/atrf/run-step',{method:'POST',headers:{'Content-Type':'application/json'},body:_stepBodyStr});
         if(resp.status===501){
           // Sin implementación en el servidor: falla visible (antes se simulaba un resultado al azar)
@@ -23960,7 +24079,7 @@ function _trExport(){
         <div class="atrf-group-lbl">Servicio</div>
         <div class="atrf-field atrf-col-3">
           <label>Tipo servicio <span class="req">★</span></label>
-          <select id="atrf-tsvc">
+          <select id="atrf-tsvc" onchange="_atrf_onSvcChange()">
             <option value="FTTH">FTTH</option><option value="FTTE">FTTE</option>
             <option value="SSAA">SSAA</option>
           </select>
@@ -24004,7 +24123,7 @@ function _trExport(){
         </div>
         <hr class="atrf-divider"/>
         <div class="atrf-group-lbl">Plan / Perfil</div>
-        <div class="atrf-field atrf-col-3">
+        <div class="atrf-field atrf-col-3" id="atrf-plan-wrap">
           <label>Plan / Perfil <span class="req">★</span></label>
           <select id="atrf-plan">
             <option class="atrf-plan-tch" hidden>400/400</option>
@@ -24012,13 +24131,54 @@ function _trExport(){
             <option>800/800</option><option>940/940</option>
           </select>
         </div>
-        <div class="atrf-field atrf-col-3">
+        <div class="atrf-field atrf-col-3" id="atrf-nplan-wrap">
           <label>Nuevo Plan / Perfil</label>
           <select id="atrf-nplan">
             <option class="atrf-plan-tch" hidden>400/400</option>
             <option selected>600/600</option>
             <option>800/800</option><option>940/940</option>
           </select>
+        </div>
+        <div class="atrf-field atrf-col-4 atrf-ssaa" style="display:none">
+          <label>Perfil SSAA (u_perfil_ssaa) <span class="req">★</span></label>
+          <input type="text" id="atrf-ssaa-perfil" list="atrf-ssaa-perfiles" placeholder="GenericD.1000M"/>
+          <span class="atrf-hint">ID de perfil de "Perfiles de velocidad" en SN</span>
+        </div>
+        <div class="atrf-field atrf-col-4 atrf-ssaa" style="display:none">
+          <label>Nuevo Perfil SSAA (Modificación)</label>
+          <input type="text" id="atrf-ssaa-nperfil" list="atrf-ssaa-perfiles" placeholder="vacío = mismo perfil"/>
+        </div>
+        <datalist id="atrf-ssaa-perfiles">
+          <option value="GenericC.320K"></option><option value="GroupC.320K"></option>
+          <option value="GenericD.800M"></option><option value="GenericD.1000M"></option>
+          <option value="GenericE.400M+60M+5M"></option><option value="GenericE.700M+80M+6M"></option>
+          <option value="GenABVlanA.1000M_AIR10M"></option>
+        </datalist>
+        <div class="atrf-field atrf-col-2 atrf-ssaa" style="display:none">
+          <label>u_inet_cvlan <span class="req">★</span></label>
+          <input type="text" id="atrf-ssaa-inet" value="356"/>
+        </div>
+        <div class="atrf-field atrf-col-2 atrf-ssaa" style="display:none">
+          <label>u_tkip_datop_cvlan <span class="req">★</span></label>
+          <input type="text" id="atrf-ssaa-tkip" value="355"/>
+        </div>
+        <div class="atrf-field atrf-col-3 atrf-ssaa" style="display:none">
+          <label>Nuevo u_inet_cvlan (Modif.)</label>
+          <input type="text" id="atrf-ssaa-ninet" placeholder="vacío = mismo"/>
+        </div>
+        <div class="atrf-field atrf-col-3 atrf-ssaa" style="display:none">
+          <label>Nuevo u_tkip_datop_cvlan (Modif.)</label>
+          <input type="text" id="atrf-ssaa-ntkip" placeholder="vacío = mismo"/>
+        </div>
+        <div class="atrf-field atrf-col-12 atrf-ssaa atrf-ssaa-tigo" style="display:none">
+          <label>TIGO (VNO 00) · VLAN opcionales (se envían solo si se completan)</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input type="text" id="atrf-ssaa-tkipu" placeholder="u_tkip_datop_uvlan" style="flex:1;min-width:120px"/>
+            <input type="text" id="atrf-ssaa-inetu" placeholder="u_inet_uvlan" style="flex:1;min-width:120px"/>
+            <input type="text" id="atrf-ssaa-inet2c" placeholder="u_inet2_cvlan" style="flex:1;min-width:120px"/>
+            <input type="text" id="atrf-ssaa-inet2u" placeholder="u_inet2_uvlan" style="flex:1;min-width:120px"/>
+          </div>
+          <span class="atrf-hint">u_sl_id: se toma automáticamente del isp_sl_id que devuelve la Asignación</span>
         </div>
         <hr class="atrf-divider"/>
         <div class="atrf-group-lbl">Serial Numbers</div>
@@ -24059,6 +24219,10 @@ function _trExport(){
             <button class="atrf-btn atrf-btn-sm" style="flex:1;font-size:10px;background:var(--atrf-surface2);border:1px solid var(--atrf-border)" onclick="_atrf_setPreset('acotada')" title="01 Factibilidad · 02 Asignación · 13 Consulta Acceso · 03 Inicio IA · 10 Cancelación IA · 11 Cancelación OOSS">📋 Regresión Acotada</button>
             <button class="atrf-btn atrf-btn-sm" style="flex:1;font-size:10px;background:var(--atrf-surface2);border:1px solid var(--atrf-border)" onclick="_atrf_setPreset('completa')" title="Flujo completo: Factibilidad → Baja + IA + Modificaciones + Consultas">📋 Regresión Completa</button>
             <button class="atrf-btn atrf-btn-sm" style="flex:1;font-size:10px;background:var(--atrf-surface2);border:1px solid var(--atrf-border)" onclick="_atrf_setPreset('sanity')" title="Sanity: Factibilidad → Asignación → RetrieveAccess → Activación → Inicio IA → Cancelación IA → Inicio IA → ONTRestart → Estado Vecino → AccesStatus → ONTRetrieve → FiberChange → RetrieveAccess → Mod Acceso → Mod Dispositivo → Finalización IA → Baja">✅ Sanity</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;padding:0 10px 6px;background:var(--atrf-surface);border-bottom:1px solid var(--atrf-border)">
+            <button class="atrf-btn atrf-btn-sm" style="flex:2;font-size:10px;background:var(--atrf-surface2);border:1px solid #22C55E" onclick="_atrf_setSsaaPreset('ssaa')" title="Colección 0002 Servicios Avanzados: Factibilidad → Asignación SSAA → RetrieveAccessAsync → EstadoVecinoAsync → Activación SSAA → Inicio IA → Cancelación IA → Inicio IA → Modificación SSAA → Finalización IA → Baja (accessDeregistrationAsync)">🟢 SSAA</button>
+            <button class="atrf-btn atrf-btn-sm" style="flex:1;font-size:10px;background:var(--atrf-surface2);border:1px solid #22C55E" onclick="_atrf_setSsaaPreset('ssaa_cancel')" title="SSAA: Factibilidad → Asignación SSAA → OossCancellationAsync">🟢 SSAA Cancel OOSS</button>
           </div>
           <div class="atrf-func-scroll" id="atrf-func-catalog"></div>
           <div id="atrf-prereq-tip" style="display:none;border-top:2px solid #3D7FFF;padding:10px 12px;background:var(--atrf-surface2);flex-direction:row;align-items:flex-start;gap:8px;font-size:11px;color:var(--atrf-text2);font-family:var(--atrf-font);line-height:1.5">
