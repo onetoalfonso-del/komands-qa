@@ -8632,6 +8632,147 @@ async def api_coreuse_poll(request: Request):
     return JSONResponse(result)
 
 
+# ─── Validación contra ServiceNow DEV (ambiente DEV / Proyecto APIM) ─────────
+# Reemplaza a CoreUse cuando la secuencia corre en DEV: lee el registro del flujo en
+# la instancia onndev vía Table API. Credenciales SOLO en variables de Railway:
+#   SNOW_DEV_URL, SNOW_DEV_USER, SNOW_DEV_PASS  (usuario de integración, sin MFA)
+# Tablas: mismas que muestra CoreUse; se pueden sobreescribir con SNOW_DEV_TABLES (JSON).
+_SNOW_DEV_TABLES = {
+    "Asignación":                          "u_assignment",
+    "Activación":                          "u_registration_activation",
+    "Modificación de Acceso":              "u_registration_modification",
+    "Bloqueo de Servicio (BL)":            "u_registration_modification",
+    "Desbloqueo de Servicio (DBL)":        "u_registration_modification",
+    "Inicio Intervención Asegurada":       "u_assured_intervention",
+    "Finalización Intervención Asegurada": "u_intervention_finalization",
+    "Cancelación Intervención Asegurada":  "u_intervention_cancellation",
+    "Cancelación Orden de Servicio":       "u_ooss_cancellation",
+    "Baja Total de Servicio":              "u_access_deregistration",
+    "Modificación de Dispositivo":         "u_device_modification",
+    "Cambio de Fibra":                     "u_fiber_change",
+    "Cambio de Pelo":                      "u_fiber_change",
+    "Reinicio ONT":                        "u_ont_restart",
+    "Consulta de Alarmas":                 "u_retrieve_data_ont",
+    "RetrieveAccess ONT":                  "u_retrieve_data_ont",
+    "RetrieveAccess":                      "u_retrieve_access",
+    "Diagnóstico de Acceso":               "u_access_status",
+}
+_SNOW_AID_FIELD = "u_access_id_vno"
+
+
+def _snow_dev_cfg():
+    import os as _os, json as _j
+    url = (_os.environ.get("SNOW_DEV_URL") or "https://onndev.service-now.com").rstrip("/")
+    user = _os.environ.get("SNOW_DEV_USER") or ""
+    pw = _os.environ.get("SNOW_DEV_PASS") or ""
+    tables = dict(_SNOW_DEV_TABLES)
+    try:
+        tables.update(_j.loads(_os.environ.get("SNOW_DEV_TABLES") or "{}"))
+    except Exception:
+        pass
+    return url, user, pw, tables
+
+
+def _snow_dev_get(path: str, params: dict, timeout: int = 25):
+    """GET a la Table API de SN DEV. Retorna (http_code, json|None, error_str)."""
+    import urllib.request as _ur, urllib.parse as _up, base64 as _b64, json as _j, ssl as _sl
+    url, user, pw, _t = _snow_dev_cfg()
+    if not (user and pw):
+        return 0, None, "SN DEV sin credenciales: configura SNOW_DEV_USER y SNOW_DEV_PASS en Railway"
+    auth = _b64.b64encode(f"{user}:{pw}".encode()).decode()
+    req = _ur.Request(f"{url}{path}?{_up.urlencode(params)}",
+                      headers={"Authorization": f"Basic {auth}", "Accept": "application/json"})
+    ctx = _sl.create_default_context()
+    try:
+        with _ur.urlopen(req, context=ctx, timeout=timeout) as r:
+            return r.getcode(), _j.loads(r.read().decode("utf-8", "replace")), ""
+    except _ur.HTTPError as he:
+        msg = {401: "usuario o contraseña rechazados por SN DEV (¿cuenta con MFA? usa un usuario de integración)",
+               403: "el usuario no tiene permiso de lectura sobre la tabla"}.get(he.code, "")
+        try:
+            det = _j.loads(he.read().decode("utf-8", "replace")).get("error", {}).get("message", "")
+        except Exception:
+            det = ""
+        return he.code, None, f"HTTP {he.code}" + (f" · {msg}" if msg else "") + (f" · {det}" if det else "")
+    except Exception as e:
+        return 0, None, f"Error de red consultando SN DEV: {e}"
+
+
+_snow_health_cache = {"ts": 0.0, "res": None}
+
+
+@app.get("/api/snow/health")
+async def api_snow_health(force: int = 0):
+    import time as _t, asyncio as _aio
+    if not force and _snow_health_cache["res"] and _t.time() - _snow_health_cache["ts"] < 60:
+        return JSONResponse(_snow_health_cache["res"])
+    code, data, err = await _aio.to_thread(_snow_dev_get, "/api/now/table/u_assignment",
+                                           {"sysparm_limit": 1, "sysparm_fields": "sys_id"})
+    res = {"ok": code == 200, "msg": "" if code == 200 else err, "instance": _snow_dev_cfg()[0]}
+    _snow_health_cache.update(ts=_t.time(), res=res)
+    return JSONResponse(res)
+
+
+@app.get("/api/snow/fields")
+async def api_snow_fields(table: str = "u_assignment"):
+    """Solo nombres de campos del último registro (sin valores): para ajustar el mapeo."""
+    import asyncio as _aio, re as _re
+    if not _re.fullmatch(r"[a-z0-9_]{1,80}", table or ""):
+        return JSONResponse({"error": "tabla inválida"}, status_code=400)
+    code, data, err = await _aio.to_thread(_snow_dev_get, f"/api/now/table/{table}",
+                                           {"sysparm_limit": 1, "sysparm_query": "ORDERBYDESCsys_created_on"})
+    if code != 200:
+        return JSONResponse({"error": err, "http": code})
+    rows = (data or {}).get("result") or []
+    return JSONResponse({"table": table, "fields": sorted(rows[0].keys()) if rows else []})
+
+
+@app.post("/api/snow/poll")
+async def api_snow_poll(request: Request):
+    """Una lectura del flujo en SN DEV. Mismo formato que /api/coreuse/poll:
+    { status: success|failure|pending|error|not_applicable, message, url }"""
+    import asyncio as _aio, datetime as _dt
+    body = await request.json()
+    aid = (body.get("access_id") or "").strip()
+    fn = (body.get("func_name") or "").strip()
+    since_ms = body.get("since_ms") or 0
+    base, _u, _p, tables = _snow_dev_cfg()
+    table = tables.get(fn)
+    if not aid:
+        return JSONResponse({"status": "not_applicable", "message": "Sin access ID"})
+    if not table:
+        return JSONResponse({"status": "not_applicable", "message": f"Sin tabla de SN DEV para {fn}"})
+    q = f"{_SNOW_AID_FIELD}={aid}^ORDERBYDESCsys_created_on"
+    code, data, err = await _aio.to_thread(_snow_dev_get, f"/api/now/table/{table}",
+                                           {"sysparm_query": q, "sysparm_limit": 5,
+                                            "sysparm_exclude_reference_link": "true"})
+    if code != 200:
+        return JSONResponse({"status": "error", "message": err})
+    rows = (data or {}).get("result") or []
+    # Si el campo no existiera SN ignora el filtro: se confirma el Access ID en cada fila
+    rows = [r for r in rows if str(r.get(_SNOW_AID_FIELD) or "").strip() == aid]
+    if since_ms:
+        lim = _dt.datetime.utcfromtimestamp(float(since_ms) / 1000) - _dt.timedelta(seconds=90)
+        def _ok(r):
+            try:
+                return _dt.datetime.strptime(str(r.get("sys_created_on")), "%Y-%m-%d %H:%M:%S") >= lim
+            except Exception:
+                return True
+        rows = [r for r in rows if _ok(r)]
+    if not rows:
+        return JSONResponse({"status": "pending", "message": f"Aún no aparece en {table} (SN DEV)"})
+    r = rows[0]
+    rc = str(r.get("u_return_code") or "").strip()
+    desc = str(r.get("u_return_code_desc") or "").strip()
+    co = str(r.get("u_customer_order") or "").strip()
+    url = f"{base}/{table}.do?sys_id={r.get('sys_id', '')}"
+    msg = f"SN DEV {table}" + (f" · código {rc}" if rc else "") + (f" · {desc}" if desc else "") + (f" · {co}" if co else "")
+    if not rc and not desc:
+        return JSONResponse({"status": "pending", "message": msg + " · en proceso", "url": url})
+    ok = (rc == "0") if rc else ("con éxito" in desc.lower() or "exitos" in desc.lower())
+    return JSONResponse({"status": "success" if ok else "failure", "message": msg, "url": url})
+
+
 # ─── Access ID tracking (tabla dedicada qa_access_ids) ───────────────────────
 
 @app.post("/api/access-ids/update")
@@ -20955,6 +21096,19 @@ function _atrfApiOnlySave(){
 }
 (function(){function f(){try{if(localStorage.getItem('qa_apionly')==='1'){var e=document.getElementById('atrf-apionly');if(e)e.checked=true;}}catch(e){}}
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',f);else f();})();
+var _snHealth={ts:0,ok:true,msg:'',warned:false,apiOnly:false};
+async function _atrfSnOk(force){
+  _snHealth.apiOnly=_atrfApiOnly();
+  if(_snHealth.apiOnly){_snHealth.msg='modo Solo APIs activado';return false;}
+  if(!force&&_snHealth.ts&&Date.now()-_snHealth.ts<60000)return _snHealth.ok;
+  try{var r=await fetch('/api/snow/health'+(force?'?force=1':''));var d=await r.json();_snHealth.ok=!!d.ok;_snHealth.msg=d.msg||'';}
+  catch(e){_snHealth.ok=false;_snHealth.msg='Error de red: '+e;}
+  _snHealth.ts=Date.now();
+  if(!_snHealth.ok&&!_snHealth.warned){_snHealth.warned=true;
+    if(typeof showToast==='function')showToast('⚠ ServiceNow DEV no disponible ('+_snHealth.msg+'): los pasos se evalúan solo con la respuesta de la API','warn');}
+  if(_snHealth.ok)_snHealth.warned=false;
+  return _snHealth.ok;
+}
 async function _atrfCuOk(force){
   _cuHealth.apiOnly=_atrfApiOnly();
   if(_cuHealth.apiOnly){_cuHealth.msg='modo Solo APIs activado';return false;}
@@ -20967,7 +21121,8 @@ async function _atrfCuOk(force){
   if(_cuHealth.ok)_cuHealth.warned=false;
   return _cuHealth.ok;
 }
-async function _atrfCuPoll(aid,fn,maxAtt,prog,since,isAsync){
+async function _atrfCuPoll(aid,fn,maxAtt,prog,since,isAsync,snow){
+  var _vN=snow?'SN DEV':'CoreUse',_vUrl=snow?'/api/snow/poll':'/api/coreuse/poll',_vH=snow?_snHealth:_cuHealth;
   // Estado final debe repetirse en lecturas seguidas (CoreUse actualiza la fila a los 5-10 s):
   // éxito 3 lecturas, fallo 5 (un código ≠ 0 puede pasar a 0 segundos después)
   var last={status:'pending',message:''},reached=false,stKey='',stN=0,STABLE=3,errN=0;
@@ -20975,18 +21130,18 @@ async function _atrfCuPoll(aid,fn,maxAtt,prog,since,isAsync){
   for(var i=1;i<=maxAtt+8;i++){
     if(_atrfStopReq)break;
     if(i>maxAtt&&!stN)break;
-    if(prog)prog.textContent='🔍 CoreUse: '+_fnLbl(fn)+(stN?' · confirmando estado ('+stN+'/'+STABLE+')':' (intento '+i+'/'+maxAtt+')')+'…';
+    if(prog)prog.textContent='🔍 '+_vN+': '+_fnLbl(fn)+(stN?' · confirmando estado ('+stN+'/'+STABLE+')':' (intento '+i+'/'+maxAtt+')')+'…';
     try{
-      var r=await fetch('/api/coreuse/poll',{method:'POST',headers:{'Content-Type':'application/json'},
+      var r=await fetch(_vUrl,{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({access_id:aid,func_name:fn,max_attempts:1,since_ms:since||null,async_mode:!!isAsync})});
       if(r.ok){last=await r.json();}
-      else{last={status:'error',message:'HTTP '+r.status+' consultando CoreUse'};}
-    }catch(e){last={status:'error',message:'Error de red consultando CoreUse: '+String(e)};}
+      else{last={status:'error',message:'HTTP '+r.status+' consultando '+_vN};}
+    }catch(e){last={status:'error',message:'Error de red consultando '+_vN+': '+String(e)};}
     last.attempts=i;
     if(last.status!=='error')reached=true;
     // CoreUse caído: 3 errores seguidos sin haber podido leerlo nunca → cortar (antes esperaba ~6 min)
     errN=last.status==='error'?errN+1:0;
-    if(errN>=3&&!reached){_cuHealth.ok=false;_cuHealth.ts=Date.now();_cuHealth.msg=last.message||'';break;}
+    if(errN>=3&&!reached){_vH.ok=false;_vH.ts=Date.now();_vH.msg=last.message||'';break;}
     if(last.status==='not_applicable')return last;
     if(last.status==='success'||last.status==='failure'){
       var k=last.status+'|'+(last.message||'');
@@ -21004,9 +21159,9 @@ async function _atrfCuPoll(aid,fn,maxAtt,prog,since,isAsync){
   }
   // Nunca se pudo leer CoreUse (login/bloqueo/red): no se culpa al paso, queda el resultado de la API
   if(!reached)return {status:'error',attempts:maxAtt,url:last.url||'',
-    message:'CoreUse no accesible tras '+maxAtt+' intentos — '+(last.message||'sin detalle')};
+    message:_vN+' no accesible tras '+maxAtt+' intentos — '+(last.message||'sin detalle')};
   return {status:'failure',attempts:maxAtt,url:last.url||'',
-    message:'CoreUse no registró resultado tras '+maxAtt+' intentos · último: '+(last.status||'')+(last.message?' — '+last.message:'')};
+    message:_vN+' no registró resultado tras '+maxAtt+' intentos · último: '+(last.status||'')+(last.message?' — '+last.message:'')};
 }
 // Si la ejecución se cae por un error de JS, no dejar la cola pegada en "Ejecutando"
 function _atrf_runCrash(e){
@@ -21117,6 +21272,8 @@ async function _atrf_runSelected(){
     var _currentAccessId=q.cfg.accessId||'';
     // ── Grupos de dependencia (misma lógica que el scheduler Python) ──────────
     var _asyncMode=q.cfg&&(q.cfg.tex==='Asíncrono'||q.cfg.tsvc==='SSAA');  // SSAA: colección asíncrona
+    // Ambiente DEV (Proyecto APIM): el resultado se valida en ServiceNow DEV (onndev) en vez de CoreUse
+    var _snowV=!!(q.cfg&&(String(q.cfg.ambiente||'').toUpperCase()==='DEV'||String(q.cfg.ambUrl||'').indexOf('apixqa')>=0));
     // En async: Activación entra al grupo secuencial para que ONTRetrieve/ONTRestart/AccesStatusAsync
     // solo arranquen después de que Activación complete (no en paralelo con ella).
     // ONTRestart/ONTRetrieve/AccesStatus requieren la Activación completa también en síncrono.
@@ -21387,19 +21544,20 @@ async function _atrf_runSelected(){
       // En modo async: RetrieveAccess, Reinicio ONT y Consulta de Alarmas SÍ tienen registro CoreUse
       // Diagnóstico de Acceso (AccesStatusAsync) en async sí deja fila "Access Status" en CoreUse
       var _cuEligible=(!_COREUSE_NO_POLL[fn]||(_asyncMode&&(fn==='Diagnóstico de Acceso'||fn==='RetrieveAccess ONT'||fn==='Consulta Estado Vecino (GET)')))&&!_sr.noAccessId;
-      var _cuUp=(_cuEligible&&_currentAccessId)?await _atrfCuOk():true;
+      var _cuUp=(_cuEligible&&_currentAccessId)?(_snowV?await _atrfSnOk():await _atrfCuOk()):true;
+      var _vH=_snowV?_snHealth:_cuHealth,_vN=_snowV?'SN DEV':'CoreUse';
       if(!_cuUp){
-        // CoreUse caído: no se espera; queda el resultado de la API, marcado
-        _trCu=_cuHealth.apiOnly
-          ?{status:'solo_api',msg:'Modo Solo APIs: no se consultó CoreUse, resultado solo de la API',attempts:0,checked:'solo_api'}
-          :{status:'caido',msg:'CoreUse no disponible ('+_cuHealth.msg+'): resultado solo de la API',attempts:0,checked:'caido'};
+        // Validador caído: no se espera; queda el resultado de la API, marcado
+        _trCu=_vH.apiOnly
+          ?{status:'solo_api',msg:'Modo Solo APIs: no se consultó '+_vN+', resultado solo de la API',attempts:0,checked:'solo_api'}
+          :{status:'caido',msg:_vN+' no disponible ('+_vH.msg+'): resultado solo de la API',attempts:0,checked:'caido'};
         _sr.coreuse_info=_trCu.msg;_sr.cuDown=true;
-        _sr.label=String(_sr.label||'')+' · ⚠ sin CoreUse';
-        _sr.cuNote='⚠ Sin confirmar en CoreUse ('+(_cuHealth.apiOnly?'modo Solo APIs':'no disponible')+')'+(_asyncMode?': en asíncrono la API solo acusó recibo':'');
+        _sr.label=String(_sr.label||'')+' · ⚠ sin '+_vN;
+        _sr.cuNote='⚠ Sin confirmar en '+_vN+' ('+(_vH.apiOnly?'modo Solo APIs':'no disponible: '+_vH.msg)+')'+(_asyncMode?': en asíncrono la API solo acusó recibo':'');
       } else if(_cuEligible&&_currentAccessId&&(pass||_is408)){
-        if(prog)prog.textContent='🔍 CoreUse: '+fn+'…';
+        if(prog)prog.textContent='🔍 '+_vN+': '+fn+'…';
         try{
-          var _cuD=await _atrfCuPoll(_currentAccessId,fn,20,prog,_t0,_asyncMode);
+          var _cuD=await _atrfCuPoll(_currentAccessId,fn,20,prog,_t0,_asyncMode,_snowV);
           if(_cuD.status==='success'||_cuD.status==='failure'){
             _sr.pass=(_cuD.status==='success');
             _sr.coreuse_msg=_cuD.message||'';_sr.coreuse_url=_cuD.url||'';_sr.coreuse_attempts=_cuD.attempts||0;
@@ -21409,9 +21567,9 @@ async function _atrf_runSelected(){
         }catch(_cuE){_trCu={status:'error',msg:'Error consultando CoreUse: '+String(_cuE),attempts:0,checked:'completo'};}
       } else if(_cuEligible&&_currentAccessId&&!pass){
         // Paso fallido en API: un chequeo rápido informativo en CoreUse (no cambia el resultado)
-        if(prog)prog.textContent='🔍 CoreUse (chequeo rápido): '+fn+'…';
+        if(prog)prog.textContent='🔍 '+_vN+' (chequeo rápido): '+fn+'…';
         try{
-          var _cuQ=await fetch('/api/coreuse/poll',{method:'POST',headers:{'Content-Type':'application/json'},
+          var _cuQ=await fetch(_snowV?'/api/snow/poll':'/api/coreuse/poll',{method:'POST',headers:{'Content-Type':'application/json'},
             body:JSON.stringify({access_id:_currentAccessId,func_name:fn,max_attempts:1,since_ms:_t0,async_mode:_asyncMode})});
           if(_cuQ.ok){var _cuQD=await _cuQ.json();
             _trCu={status:_cuQD.status||'',msg:_cuQD.message||'',attempts:_cuQD.attempts||0,checked:'rapido'};
