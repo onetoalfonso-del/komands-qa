@@ -6983,8 +6983,12 @@ async def atrf_run_step(request: Request):
             "u_service_type": svc_type,
         }
         req_body_str = _j.dumps(req_body_dict, indent=4, ensure_ascii=False)
-        if use_pre or _is_dev or is_ssaa:
-            _fact_url = f"{apim_url.rstrip('/')}/fullFillment-Factibilidad/v1/feasibilityUpselling"
+        # Asíncrono FTTH: colección "APIS ASINCRONAS" → FactibilidadSimplificada/factibilidad_v4 (mismo body,
+        # responde con el resultado). SSAA: feasibilityUpselling (colección Servicios Avanzados).
+        _fact_v4 = async_mode and not is_ssaa and not use_pre
+        if use_pre or _is_dev or is_ssaa or _fact_v4:
+            _fact_url = (f"{apim_url.rstrip('/')}/fullFillment-FactibilidadSimplificada/v1/factibilidad_v4" if _fact_v4
+                         else f"{apim_url.rstrip('/')}/fullFillment-Factibilidad/v1/feasibilityUpselling")
             _pass = False; _res_body = ""; _http_code = 0
             try:
                 _api_req = _ur.Request(_fact_url,
@@ -20831,6 +20835,7 @@ var _ATRF_ENDPOINT_MAP={
 };
 var _ATRF_ENDPOINT_MAP_ASYNC={
   "RetrieveAccess":                      "fullFillment-retrieveAccessAsync/v1/retrieveAccessAsync",
+  "Factibilidad":                        "fullFillment-FactibilidadSimplificada/v1/factibilidad_v4",
   "Diagnóstico de Acceso":               "fullFillment-AccesStatusAsync/v1/AccesStatusAsync",
   "Reinicio ONT":                        "fullFillment-oNTRestartAsync/v1/ONTRestartAsync",
   "RetrieveAccess ONT":                  "fullFillment-oNTRetrieveAsync/v1/ONTRetrieveAsync",
