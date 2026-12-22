@@ -6988,26 +6988,39 @@ async def atrf_run_step(request: Request):
         # responde con el resultado). SSAA: feasibilityUpselling (colección Servicios Avanzados).
         _fact_v4 = async_mode and not is_ssaa and not use_pre
         if use_pre or _is_dev or is_ssaa or _fact_v4:
-            _fact_url = (f"{apim_url.rstrip('/')}/fullFillment-FactibilidadSimplificada/v1/factibilidad_v4" if _fact_v4
-                         else f"{apim_url.rstrip('/')}/fullFillment-Factibilidad/v1/feasibilityUpselling")
-            _pass = False; _res_body = ""; _http_code = 0
-            try:
-                _api_req = _ur.Request(_fact_url,
-                    data=_j.dumps(req_body_dict).encode("utf-8"),
-                    headers={"Authorization": f"Bearer {token}",
-                             "Content-Type": "application/json",
-                             "vnoId": vno})
-                _ctx2 = _sl.create_default_context()
-                _ctx2.check_hostname = False; _ctx2.verify_mode = _sl.CERT_NONE
-                with _ur.urlopen(_api_req, context=_ctx2, timeout=90) as _r:
-                    _res_body = _r.read().decode("utf-8", errors="replace")
-                    _http_code = _r.getcode()
-            except _ur.HTTPError as _he:
-                _http_code = _he.code
-                try: _res_body = _he.read().decode("utf-8", errors="replace")
-                except: _res_body = str(_he)
-            except Exception as _ae:
-                _res_body = f"Error HTTP directo: {_ae}"
+            _base = apim_url.rstrip('/')
+            # factibilidad_v4 requiere suscripción de la app de la VNO en el APIM (la app TCH de QA
+            # no la tiene: 403 900908). En ese caso se usa la Factibilidad síncrona de siempre.
+            _fact_urls = ([f"{_base}/fullFillment-FactibilidadSimplificada/v1/factibilidad_v4",
+                           f"{_base}/presales-feasibility/v1/feasibility"] if _fact_v4
+                          else [f"{_base}/fullFillment-Factibilidad/v1/feasibilityUpselling"])
+            _fact_note = ""
+            for _fi, _fact_url in enumerate(_fact_urls):
+                _pass = False; _res_body = ""; _http_code = 0
+                try:
+                    _api_req = _ur.Request(_fact_url,
+                        data=_j.dumps(req_body_dict).encode("utf-8"),
+                        headers={"Authorization": f"Bearer {token}",
+                                 "Content-Type": "application/json",
+                                 "Accept": "application/json",
+                                 "vnoId": vno})
+                    _ctx2 = _sl.create_default_context()
+                    _ctx2.check_hostname = False; _ctx2.verify_mode = _sl.CERT_NONE
+                    with _ur.urlopen(_api_req, context=_ctx2, timeout=90) as _r:
+                        _res_body = _r.read().decode("utf-8", errors="replace")
+                        _http_code = _r.getcode()
+                except _ur.HTTPError as _he:
+                    _http_code = _he.code
+                    try: _res_body = _he.read().decode("utf-8", errors="replace")
+                    except: _res_body = str(_he)
+                except Exception as _ae:
+                    _res_body = f"Error HTTP directo: {_ae}"
+                _no_sub = _http_code == 403 and ("900908" in _res_body or "Subscription" in _res_body)
+                if not (_no_sub and _fi + 1 < len(_fact_urls)):
+                    break
+                _fact_note = ("factibilidad_v4 respondió 403 (la app de la VNO " + vno +
+                              " no está suscrita a esa API en el APIM): se usó presales-feasibility/v1/feasibility")
+                print(f"[factibilidad] VNO {vno}: {_fact_note}")
             _fact_aid_pre = ""
             try:
                 _rj = _j.loads(_res_body)
@@ -7021,7 +7034,8 @@ async def atrf_run_step(request: Request):
             except Exception:
                 _pass = _http_code in (200, 201)
             return JSONResponse({"pass": _pass, "req": req_body_str,
-                                 "res": _res_body, "vno": vno, "func": func_name,
+                                 "res": _res_body + (f"  // ⚠ {_fact_note}" if _fact_note else ""),
+                                 "vno": vno, "func": func_name,
                                  "httpCode": _http_code, "accessId": _fact_aid_pre})
         # QA: usar Newman con colección QA
         folder_name = QA_FACTIBILIDAD_FOLDER_MAP.get(vno, "feasibility-KAO")
